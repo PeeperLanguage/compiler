@@ -85,6 +85,11 @@ impl Lowering<'_> {
                     Value::Register(self.emit(compare, span))
                 }
                 thir::ExprKind::Length(value) => self.lower_length(*value, span)?,
+                thir::ExprKind::OrElse {
+                    holds,
+                    value,
+                    fallback,
+                } => self.lower_or_else(*holds, *value, *fallback, ty, span)?,
                 thir::ExprKind::Binary {
                     op: op @ (operators::BinaryOp::LogicalAnd | operators::BinaryOp::LogicalOr),
                     left,
@@ -1297,6 +1302,51 @@ impl Lowering<'_> {
         self.store_reference(place.clone(), address, span);
         let length_place = self.second_word(place);
         self.store(self.usize, length_place, length, span);
+    }
+
+    /// `value orelse fallback`, of the type `ty`: `holds`, then `value` when
+    /// it is true, or else `fallback`, run only then.
+    fn lower_or_else(
+        &mut self,
+        holds: Id<thir::Expr>,
+        value: Id<thir::Expr>,
+        fallback: Id<thir::Expr>,
+        ty: semantic_types::TypeId,
+        span: Span,
+    ) -> Option<Value> {
+        let (holds_span, value_span, fallback_span) = (
+            self.thir.exprs.span(holds),
+            self.thir.exprs.span(value),
+            self.thir.exprs.span(fallback),
+        );
+        // What `holds` stores in its temporary, `value` reads again.
+        let holds = self.lower_expr(holds)?.register();
+        let result = mir::Place::whole(self.temporary(ty, span));
+        let held_block = self.new_block(value_span);
+        let fallback_block = self.new_block(fallback_span);
+        let join = self.new_block(span);
+        self.finish(mir::Terminator::Branch {
+            condition: holds,
+            span: holds_span,
+            then: held_block,
+            otherwise: fallback_block,
+        });
+        self.block = held_block;
+        let held = self.lower_expr(value)?;
+        self.put(result.clone(), held, ty, value_span);
+        self.finish(mir::Terminator::Jump(join));
+        self.block = fallback_block;
+        // The fallback's temporaries end with it, as it may not run.
+        let temporaries = self.declared.len();
+        let fallback = self.lower_expr(fallback)?;
+        // A block that leaves gives nothing.
+        if !matches!(fallback, Value::Nothing) {
+            self.put(result.clone(), fallback, ty, fallback_span);
+        }
+        self.close_scopes(temporaries, fallback_span);
+        self.finish(mir::Terminator::Jump(join));
+        self.block = join;
+        Some(self.read(result, ty, span))
     }
 
     /// `left && right` or `left || right`: `right` runs only when `left`
